@@ -212,6 +212,8 @@ impl obs_source_info {
 }
 
 pub struct ObsFrontendApi {
+    #[cfg(windows)]
+    pub current_scene: unsafe extern "C" fn() -> *mut obs_source_t,
     pub add_event_callback:
         unsafe extern "C" fn(callback: obs_frontend_event_cb, private_data: *mut c_void),
     pub remove_event_callback:
@@ -220,7 +222,27 @@ pub struct ObsFrontendApi {
     pub recording_active: unsafe extern "C" fn() -> bool,
 }
 
+#[cfg(windows)]
+pub struct SceneApi {
+    pub find: unsafe extern "C" fn(*const c_char) -> *mut obs_source_t,
+    pub release: unsafe extern "C" fn(*mut obs_source_t),
+    pub scene: unsafe extern "C" fn(*mut obs_source_t) -> *mut c_void,
+    pub add: unsafe extern "C" fn(*mut c_void, *mut obs_source_t) -> *mut c_void,
+    pub create: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *mut obs_data_t,
+        *mut obs_data_t,
+    ) -> *mut obs_source_t,
+    pub new_data: unsafe extern "C" fn() -> *mut obs_data_t,
+    pub free_data: unsafe extern "C" fn(*mut obs_data_t),
+    pub set_int: unsafe extern "C" fn(*mut obs_data_t, *const c_char, i64),
+    pub set_string: unsafe extern "C" fn(*mut obs_data_t, *const c_char, *const c_char),
+}
+
 pub struct ObsApi {
+    #[cfg(windows)]
+    pub scenes: SceneApi,
     pub blog: unsafe extern "C" fn(log_level: c_int, format: *const c_char, ...),
     pub register_source_s: unsafe extern "C" fn(info: *const obs_source_info, size: usize),
     pub get_audio: unsafe extern "C" fn() -> *mut audio_t,
@@ -402,6 +424,8 @@ fn load_api() -> Result<ObsApi, &'static str> {
 
     let frontend = dynload::open_frontend().and_then(|fe| unsafe {
         Some(ObsFrontendApi {
+            #[cfg(windows)]
+            current_scene: dynload::sym(&fe, c"obs_frontend_get_current_scene")?,
             add_event_callback: dynload::sym(&fe, c"obs_frontend_add_event_callback")?,
             remove_event_callback: dynload::sym(&fe, c"obs_frontend_remove_event_callback")?,
             streaming_active: dynload::sym(&fe, c"obs_frontend_streaming_active")?,
@@ -410,6 +434,18 @@ fn load_api() -> Result<ObsApi, &'static str> {
     });
 
     Ok(ObsApi {
+        #[cfg(windows)]
+        scenes: SceneApi {
+            find: req!("obs_get_source_by_name"),
+            release: req!("obs_source_release"),
+            scene: req!("obs_scene_from_source"),
+            add: req!("obs_scene_add"),
+            create: req!("obs_source_create"),
+            new_data: req!("obs_data_create"),
+            free_data: req!("obs_data_release"),
+            set_int: req!("obs_data_set_int"),
+            set_string: req!("obs_data_set_string"),
+        },
         blog: req!("blog"),
         register_source_s: req!("obs_register_source_s"),
         get_audio: req!("obs_get_audio"),

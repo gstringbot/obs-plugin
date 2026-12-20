@@ -8,6 +8,8 @@ pub mod audio;
 pub mod config;
 mod filter;
 pub mod obs_abi;
+#[cfg(windows)]
+mod pairing;
 pub mod worker;
 
 use std::ffi::c_char;

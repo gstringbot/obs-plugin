@@ -1,6 +1,6 @@
 [package]
 name = "gstring-captions-obs"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 edition = "2024"
 publish = false
 description = "Native OBS Studio audio filter plugin for GString live captions"
@@ -30,8 +30,11 @@ url = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials"] }
+
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "test-util"] }
 
 [profile.release]
 lto = true

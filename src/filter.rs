@@ -10,10 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
 
-use crate::audio::{PcmResampler, VadGate};
+use crate::audio::{InputMonitor, PcmResampler, VadGate};
 use crate::config::{
     COMPILE_TIME_OVERLAY_URL, CaptureMode, FilterSettings, NoiseGatePreset, parse_connection,
 };
@@ -39,8 +38,10 @@ const PROP_RESPECT_MUTE: &std::ffi::CStr = c"respect_obs_mute";
 const PROP_NOISE_GATE: &std::ffi::CStr = c"noise_gate";
 const PROP_RECONNECT: &std::ffi::CStr = c"reconnect_now";
 
-/// Capacity of the audio-thread -> worker channel (~3.2 seconds of 100 ms frames).
-const AUDIO_QUEUE_CAPACITY: usize = 32;
+const PROP_FRAME: &std::ffi::CStr = c"audio_frame_ms";
+const PROP_FILTERED: &std::ffi::CStr = c"low_pass";
+/// At most one second at the shortest cadence. The worker also enforces age.
+const AUDIO_QUEUE_CAPACITY: usize = 1000 / 20;
 
 /// Global OBS streaming/recording flags updated from `obs-frontend-api` events.
 static FRONTEND_STREAMING: AtomicBool = AtomicBool::new(false);
@@ -56,6 +57,9 @@ struct FilterControl {
     status: Arc<StatusSink>,
     /// Cached bit-exact noise floor read on the audio thread without locking.
     noise_floor_bits: AtomicU32,
+    frame_ms: AtomicU32,
+    filtered: AtomicBool,
+    adaptive: AtomicBool,
     /// Cached boolean read on the audio thread without locking.
     respect_obs_mute: AtomicBool,
     /// Cached capture mode discriminant (`0` Always, `1` Streaming, `2` StreamOrRec).
@@ -89,7 +93,7 @@ impl FilterControl {
     }
 
     fn is_parent_muted(&self) -> bool {
-        if !self.respect_obs_mute.load(Ordering::Relaxed) {
+        if !self.runtime.testing() && !self.respect_obs_mute.load(Ordering::Relaxed) {
             return false;
         }
         let Some(obs) = api() else {
@@ -119,6 +123,10 @@ impl FilterControl {
             CaptureMode::Always => "Idle.".to_owned(),
         };
         let connection = parse_connection(&settings.capture_key, &settings.server_url)
+            .map(|mut c| {
+                c.guest = settings.guest;
+                c
+            })
             .map_err(|e| e.message().to_owned());
         let muted = self.is_parent_muted();
         self.runtime.update_from_audio_thread(enabled, muted);
@@ -126,12 +134,26 @@ impl FilterControl {
             connection,
             active: mode_ok,
             inactive_reason,
-            muted,
             reconnect_nonce: self.reconnect_nonce.load(Ordering::Relaxed),
         }
     }
 
     fn sync_from_settings(&self, next: FilterSettings) {
+        // A test never authorizes forwarding audio to a different destination.
+        if self.settings.lock().is_ok_and(|old| {
+            old.capture_key != next.capture_key
+                || old.server_url != next.server_url
+                || old.guest != next.guest
+                || old.capture_mode != next.capture_mode
+        }) {
+            self.runtime.set_test(false);
+        }
+        self.frame_ms.store(next.frame_ms, Ordering::Relaxed);
+        self.filtered.store(next.filtered, Ordering::Relaxed);
+        self.adaptive.store(
+            next.noise_gate == NoiseGatePreset::Adaptive,
+            Ordering::Relaxed,
+        );
         self.noise_floor_bits
             .store(next.noise_gate.rms_threshold().to_bits(), Ordering::Relaxed);
         self.respect_obs_mute
@@ -158,6 +180,33 @@ impl FilterControl {
         };
         let desired = self.compute_desired(&settings);
         let _ = self.state_tx.send(desired);
+    }
+
+    // Called only when OBS builds the settings dialog. Compare both the
+    // source and the configured role, without taking locks on the audio path.
+    fn duplicate_warning(&self) -> Option<&'static str> {
+        let obs = api()?;
+        let current = self.state_tx.borrow().connection.clone().ok()?;
+        let filters = ACTIVE_FILTERS.try_lock().ok()?;
+        let parent = unsafe { (obs.filter_get_parent)(self.source_ptr()) };
+        for other in filters.iter() {
+            if other.source == self.source || !other.is_source_enabled() {
+                continue;
+            }
+            let Ok(conn) = other.state_tx.borrow().connection.clone() else {
+                continue;
+            };
+            if !parent.is_null() && unsafe { (obs.filter_get_parent)(other.source_ptr()) } == parent
+            {
+                return Some("Two caption filters use this source. Keep only one enabled.");
+            }
+            if current == conn {
+                return Some(
+                    "Another filter uses this key and role. Select an isolated guest or disable the duplicate.",
+                );
+            }
+        }
+        None
     }
 
     fn request_reconnect(&self) {
@@ -198,6 +247,14 @@ unsafe extern "C" fn on_frontend_event(event: c_int, _private_data: *mut c_void)
         };
         if relevant && let Ok(list) = ACTIVE_FILTERS.lock() {
             for ctrl in list.iter() {
+                if matches!(
+                    event,
+                    OBS_FRONTEND_EVENT_STREAMING_STARTING
+                        | OBS_FRONTEND_EVENT_STREAMING_STARTED
+                        | OBS_FRONTEND_EVENT_EXIT
+                ) {
+                    ctrl.runtime.set_test(false);
+                }
                 ctrl.refresh_runtime_state();
             }
         }
@@ -238,6 +295,7 @@ pub fn unregister_frontend_hooks() {
 struct AudioState {
     resampler: PcmResampler,
     vad: VadGate,
+    monitor: InputMonitor,
 }
 
 /// Per-filter instance owned by OBS between `create` and `destroy`.
@@ -245,7 +303,7 @@ struct FilterInstance {
     control: Arc<FilterControl>,
     audio: Mutex<AudioState>,
     /// Non-blocking bounded sender to the background WebSocket worker.
-    audio_tx: mpsc::Sender<Bytes>,
+    audio_tx: mpsc::Sender<crate::worker::AudioFrame>,
     /// Background worker OS thread handle (joined on `destroy`).
     worker_thread: Option<JoinHandle<()>>,
 }
@@ -266,6 +324,15 @@ fn read_settings(obs: &ObsApi, data: *mut obs_data_t) -> FilterSettings {
             capture_mode: CaptureMode::from_setting(&mode_str),
             respect_obs_mute,
             noise_gate: NoiseGatePreset::from_setting(&gate_str),
+            frame_ms: match read_c_string((obs.data_get_string)(data, PROP_FRAME.as_ptr())).as_str()
+            {
+                "20" => 20,
+                "40" => 40,
+                "50" => 50,
+                _ => 100,
+            },
+            guest: (obs.data_get_bool)(data, c"guest".as_ptr()),
+            filtered: (obs.data_get_bool)(data, PROP_FILTERED.as_ptr()),
         }
     }
 }
@@ -291,6 +358,7 @@ unsafe extern "C" fn filter_get_defaults(settings: *mut obs_data_t) {
                 PROP_CAPTURE_MODE.as_ptr(),
                 c"streaming".as_ptr(),
             );
+            (obs.data_set_default_string)(settings, PROP_FRAME.as_ptr(), c"100".as_ptr());
             (obs.data_set_default_bool)(settings, PROP_RESPECT_MUTE.as_ptr(), true);
             (obs.data_set_default_string)(settings, PROP_NOISE_GATE.as_ptr(), c"normal".as_ptr());
         }
@@ -313,6 +381,122 @@ unsafe extern "C" fn on_reconnect_clicked(
     .unwrap_or(false)
 }
 
+#[cfg(windows)]
+unsafe extern "C" fn on_pair_clicked(
+    _: *mut obs_properties_t,
+    _: *mut obs_property_t,
+    data: *mut c_void,
+) -> bool {
+    catch_unwind(|| {
+        let Some(instance) = (unsafe { (data as *const FilterInstance).as_ref() }) else {
+            return false;
+        };
+        let ctrl = &instance.control;
+        let conn = ctrl
+            .state_tx
+            .borrow()
+            .connection
+            .clone()
+            .ok()
+            .filter(|c| c.token.starts_with("pair."));
+        if conn.is_none() {
+            ctrl.status.set(WorkerStatus::warning(
+                "Paste a pairing code into OBS plugin key first.",
+            ));
+            return false;
+        }
+        if let Ok(mut slot) = ctrl.runtime.pair.lock() {
+            *slot = conn;
+        }
+        ctrl.runtime.changed.notify_one();
+        true
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn on_display_clicked(
+    _: *mut obs_properties_t,
+    _: *mut obs_property_t,
+    data: *mut c_void,
+) -> bool {
+    catch_unwind(|| {
+        let Some(instance) = (unsafe { (data as *const FilterInstance).as_ref() }) else {
+            return false;
+        };
+        let ctrl = &instance.control;
+        let conn = ctrl.state_tx.borrow().connection.clone();
+        let result = conn
+            .ok()
+            .and_then(|c| crate::pairing::load(&c))
+            .ok_or("Pair this filter before adding a display.")
+            .and_then(|account| crate::pairing::add_display(&account));
+        ctrl.status.set(match result {
+            Ok(()) => {
+                WorkerStatus::normal("Display added. Check the scene and run a caption test.")
+            }
+            Err(e) => WorkerStatus::warning(e),
+        });
+        true
+    })
+    .unwrap_or(false)
+}
+
+unsafe extern "C" fn on_test_clicked(
+    _props: *mut obs_properties_t,
+    _property: *mut obs_property_t,
+    data: *mut c_void,
+) -> bool {
+    catch_unwind(|| {
+        let Some(instance) = (unsafe { (data as *const FilterInstance).as_ref() }) else {
+            return false;
+        };
+        let ctrl = &instance.control;
+        let start = !ctrl.runtime.testing();
+        if start {
+            let Ok(conn) = ctrl.state_tx.borrow().connection.clone() else {
+                ctrl.status.set(WorkerStatus::warning(
+                    "Configure a plugin key before testing.",
+                ));
+                return false;
+            };
+            if conn.guest {
+                ctrl.status.set(WorkerStatus::warning(
+                    "Run the test on your primary source.",
+                ));
+                return false;
+            }
+            #[cfg(windows)]
+            if conn.token.starts_with("pair.") && crate::pairing::load(&conn).is_none() {
+                ctrl.status
+                    .set(WorkerStatus::warning("Click Pair before starting a test."));
+                return false;
+            }
+        }
+        if start
+            && (!ctrl.is_source_enabled()
+                || ctrl.mode().is_active(
+                    FRONTEND_STREAMING.load(Ordering::Relaxed),
+                    FRONTEND_RECORDING.load(Ordering::Relaxed),
+                ))
+        {
+            ctrl.status.set(WorkerStatus::warning(
+                "Test requires an enabled, idle filter.",
+            ));
+            return false;
+        }
+        if let Ok(mut dsp) = instance.audio.lock() {
+            dsp.resampler.reset();
+            dsp.vad.reset();
+            dsp.monitor = InputMonitor::default();
+        }
+        ctrl.runtime.set_test(start);
+        ctrl.refresh_runtime_state();
+        true
+    })
+    .unwrap_or(false)
+}
+
 unsafe extern "C" fn filter_get_properties(data: *mut c_void) -> *mut obs_properties_t {
     catch_unwind(|| {
         let Some(obs) = api() else {
@@ -324,7 +508,13 @@ unsafe extern "C" fn filter_get_properties(data: *mut c_void) -> *mut obs_proper
             let status_snapshot = if data.is_null() {
                 WorkerStatus::normal("Not configured — paste your OBS plugin key below.")
             } else {
-                (&*(data as *const FilterInstance)).control.status.get()
+                let ctrl = &(*(data as *const FilterInstance)).control;
+                let status = ctrl.status.get();
+                if status.tone == StatusTone::Normal && ctrl.is_source_enabled() {
+                    ctrl.duplicate_warning().map(WorkerStatus::warning).unwrap_or(status)
+                } else {
+                    status
+                }
             };
             let status_cstr = CString::new(status_snapshot.text)
                 .unwrap_or_else(|_| CString::new("Status unavailable").unwrap_or_default());
@@ -355,6 +545,16 @@ unsafe extern "C" fn filter_get_properties(data: *mut c_void) -> *mut obs_proper
                     .as_ptr(),
             );
 
+            #[cfg(windows)]
+            {
+                (obs.properties_add_button)(
+                    props, c"pair".as_ptr(), c"Pair".as_ptr(), Some(on_pair_clicked),
+                );
+                (obs.properties_add_button)(
+                    props, c"add_display".as_ptr(),
+                    c"Add caption display to current scene".as_ptr(), Some(on_display_clicked),
+                );
+            }
             let mode_prop = (obs.properties_add_list)(
                 props,
                 PROP_CAPTURE_MODE.as_ptr(),
@@ -384,6 +584,10 @@ unsafe extern "C" fn filter_get_properties(data: *mut c_void) -> *mut obs_proper
                 c"Pause captions when this OBS audio source is muted".as_ptr(),
             );
 
+            (obs.properties_add_bool)(
+                props, c"guest".as_ptr(),
+                c"Isolated guest source (final captions only, uses additional minutes)".as_ptr(),
+            );
             let gate_prop = (obs.properties_add_list)(
                 props,
                 PROP_NOISE_GATE.as_ptr(),
@@ -407,6 +611,31 @@ unsafe extern "C" fn filter_get_properties(data: *mut c_void) -> *mut obs_proper
                 c"high".as_ptr(),
             );
 
+            (obs.property_list_add_string)(
+                gate_prop, c"Adaptive (experimental)".as_ptr(), c"adaptive".as_ptr(),
+            );
+            let frame = (obs.properties_add_list)(
+                props, PROP_FRAME.as_ptr(), c"Audio frame length".as_ptr(),
+                obs_combo_type::OBS_COMBO_TYPE_LIST, obs_combo_format::OBS_COMBO_FORMAT_STRING,
+            );
+            for (label, value) in [
+                (c"100 ms (default)", c"100"), (c"50 ms", c"50"),
+                (c"40 ms", c"40"), (c"20 ms", c"20"),
+            ] {
+                (obs.property_list_add_string)(frame, label.as_ptr(), value.as_ptr());
+            }
+            (obs.properties_add_bool)(
+                props, PROP_FILTERED.as_ptr(), c"Filter high frequencies before downsampling".as_ptr(),
+            );
+            let testing = !data.is_null() && (&*(data as *const FilterInstance)).control.runtime.testing();
+            let test_label = if testing {
+                c"Stop caption test"
+            } else {
+                c"Test captions for 30 seconds (uses minutes, visible on displays and enabled Twitch extension)"
+            };
+            (obs.properties_add_button)(
+                props, c"test_captions".as_ptr(), test_label.as_ptr(), Some(on_test_clicked),
+            );
             let server_prop = (obs.properties_add_text)(
                 props,
                 PROP_SERVER_URL.as_ptr(),
@@ -466,7 +695,6 @@ unsafe extern "C" fn filter_create(
             connection: Err("Starting…".to_owned()),
             active: false,
             inactive_reason: "Starting…".to_owned(),
-            muted: false,
             reconnect_nonce: 0,
         };
         let (state_tx, state_rx) = watch::channel(placeholder);
@@ -479,6 +707,9 @@ unsafe extern "C" fn filter_create(
             state_tx,
             runtime: Arc::clone(&runtime),
             status: Arc::clone(&status),
+            frame_ms: AtomicU32::new(initial_settings.frame_ms),
+            filtered: AtomicBool::new(initial_settings.filtered),
+            adaptive: AtomicBool::new(initial_settings.noise_gate == NoiseGatePreset::Adaptive),
             noise_floor_bits: AtomicU32::new(initial_settings.noise_gate.rms_threshold().to_bits()),
             respect_obs_mute: AtomicBool::new(initial_settings.respect_obs_mute),
             capture_mode: AtomicU32::new(match initial_settings.capture_mode {
@@ -524,6 +755,7 @@ unsafe extern "C" fn filter_create(
             audio: Mutex::new(AudioState {
                 resampler: PcmResampler::default(),
                 vad: VadGate::default(),
+                monitor: InputMonitor::default(),
             }),
             audio_tx,
             worker_thread,
@@ -585,7 +817,9 @@ unsafe extern "C" fn filter_audio(
         let streaming = FRONTEND_STREAMING.load(Ordering::Relaxed);
         let recording = FRONTEND_RECORDING.load(Ordering::Relaxed);
         let enabled = instance.control.is_source_enabled();
-        let active = enabled && instance.control.mode().is_active(streaming, recording);
+        let active = enabled
+            && (instance.control.runtime.testing()
+                || instance.control.mode().is_active(streaming, recording));
         let muted = instance.control.is_parent_muted();
         instance
             .control
@@ -599,6 +833,7 @@ unsafe extern "C" fn filter_audio(
         if !active || muted {
             dsp.resampler.reset();
             dsp.vad.reset();
+            dsp.monitor = InputMonitor::default();
             return;
         }
 
@@ -628,14 +863,32 @@ unsafe extern "C" fn filter_audio(
         }
 
         let floor = f32::from_bits(instance.control.noise_floor_bits.load(Ordering::Relaxed));
+        let ms = instance.control.frame_ms.load(Ordering::Relaxed) as usize;
+        if dsp
+            .resampler
+            .configure(ms, instance.control.filtered.load(Ordering::Relaxed))
+        {
+            dsp.vad.reset();
+        }
         dsp.vad.set_noise_floor(floor);
+        dsp.vad
+            .configure(ms, instance.control.adaptive.load(Ordering::Relaxed));
 
-        let AudioState { resampler, vad } = &mut *dsp;
+        let AudioState {
+            resampler,
+            vad,
+            monitor,
+        } = &mut *dsp;
+        let runtime = &instance.control.runtime;
+        let testing = runtime.testing();
         let tx = &instance.audio_tx;
         resampler.push_planar(&planes[..plane_count], sample_rate, |chunk| {
+            if testing && let Some(issue) = monitor.push(&chunk) {
+                runtime.input_issue.store(issue as u8, Ordering::Relaxed);
+            }
             vad.push(chunk, |pcm| {
                 // Non-blocking: never stall the real-time OBS audio thread.
-                let _ = tx.try_send(pcm);
+                let _ = tx.try_send((std::time::Instant::now(), pcm));
             });
         });
     });

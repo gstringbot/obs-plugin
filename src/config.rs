@@ -42,6 +42,7 @@ impl CaptureMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoiseGatePreset {
     Low,
+    Adaptive,
     Normal,
     High,
 }
@@ -54,6 +55,7 @@ impl NoiseGatePreset {
     #[must_use]
     pub fn from_setting(value: &str) -> Self {
         match value.trim() {
+            "adaptive" => Self::Adaptive,
             Self::KEY_LOW => Self::Low,
             Self::KEY_HIGH => Self::High,
             _ => Self::Normal,
@@ -64,7 +66,7 @@ impl NoiseGatePreset {
     pub fn rms_threshold(self) -> f32 {
         match self {
             Self::Low => 0.004,
-            Self::Normal => DEFAULT_NOISE_FLOOR,
+            Self::Normal | Self::Adaptive => DEFAULT_NOISE_FLOOR,
             Self::High => 0.016,
         }
     }
@@ -72,6 +74,7 @@ impl NoiseGatePreset {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionConfig {
+    pub guest: bool,
     /// Normalized `ws://.../overlay/ws` or `wss://.../overlay/ws` endpoint.
     pub ws_url: String,
     /// Bearer token (`Role::PluginCapture` or `Role::Capture`).
@@ -165,6 +168,7 @@ pub fn parse_connection(
 
     let ws_url = normalize_ws_url(base_url)?;
     Ok(ConnectionConfig {
+        guest: false,
         ws_url,
         token: token.to_owned(),
     })
@@ -229,6 +233,9 @@ pub struct FilterSettings {
     pub capture_mode: CaptureMode,
     pub respect_obs_mute: bool,
     pub noise_gate: NoiseGatePreset,
+    pub frame_ms: u32,
+    pub filtered: bool,
+    pub guest: bool,
 }
 
 impl Default for FilterSettings {
@@ -239,6 +246,9 @@ impl Default for FilterSettings {
             capture_mode: CaptureMode::StreamingOnly,
             respect_obs_mute: true,
             noise_gate: NoiseGatePreset::Normal,
+            frame_ms: 100,
+            filtered: false,
+            guest: false,
         }
     }
 }
